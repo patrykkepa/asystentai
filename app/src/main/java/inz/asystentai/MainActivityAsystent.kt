@@ -1,502 +1,353 @@
 package inz.asystentai
 
+
 import android.Manifest
 import android.app.Activity
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.media.AudioFormat
-import android.media.AudioRecord
-import android.media.MediaPlayer
-import android.media.MediaRecorder
 import android.os.Bundle
 import android.speech.RecognizerIntent
-import android.speech.tts.TextToSpeech
-import android.util.Base64
-import android.util.Log
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.activity.result.contract.ActivityResultContracts.StartActivityForResult
-import androidx.camera.core.*
-import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
-import androidx.compose.foundation.background
-import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.*
-import androidx.compose.material3.*
-import androidx.compose.runtime.*
-import androidx.compose.ui.Alignment
-import androidx.compose.ui.Modifier
-import androidx.compose.ui.unit.dp
-import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.runtime.collectAsState
 import androidx.core.content.ContextCompat
-import kotlinx.coroutines.*
-import okhttp3.*
-import okhttp3.MediaType.Companion.toMediaTypeOrNull
-import org.json.JSONArray
-import org.json.JSONObject
-import java.io.File
-import java.io.FileWriter
-import java.io.IOException
-import java.nio.ByteBuffer
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.lifecycleScope
+import inz.asystentai.core.logging.AppLogger
+import inz.asystentai.data.openai.OpenAiAssistantService
+import inz.asystentai.domain.scheduler.FrequencyScheduler
+import inz.asystentai.domain.voice.VoiceCommandHandler
+import inz.asystentai.platform.audio.NoiseDetector
+import inz.asystentai.platform.audio.SoundPlayer
+import inz.asystentai.platform.camera.CameraController
+import inz.asystentai.platform.tts.TtsController
+import inz.asystentai.ui.MainViewModel
+import inz.asystentai.ui.MainViewModelFactory
+import inz.asystentai.ui.ResponseScreen2
+import inz.asystentai.ui.state.FeedbackCommand
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import java.util.Locale
-import java.util.concurrent.ExecutorService
-import java.util.concurrent.Executors
 
 class MainActivityAsystent : ComponentActivity() {
 
     // =======================
-    //  Klucz i endpoint
+    //  Klucz i endpoint OpenAI
     // =======================
     private val openAiApiKey = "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"
+
     private val openAiUrl = "https://api.openai.com/v1/chat/completions"
 
     // =======================
-    //   Nazwy plików logów
+    //  Platform / controllers (Android-specific)
     // =======================
-    private val logFileName = "app_logs.txt"
+    // To są elementy ściśle związane z Androidem (kamera, audio, TTS),
+    // dlatego zostają w Activity (ViewModel nie powinien znać klas Android SDK).
+    private lateinit var previewView: PreviewView              // widok kamery używany w Compose przez AndroidView
+    private lateinit var cameraController: CameraController    // nasz wrapper na CameraX (init + captureBase64)
+    private lateinit var noiseDetector: NoiseDetector          // nasz wrapper na AudioRecord (wykrywa głośny dźwięk)
+    private lateinit var tts: TtsController                    // wrapper na TextToSpeech (mówienie i stop)
+    private lateinit var soundPlayer: SoundPlayer              // wrapper na MediaPlayer (dźwięki safe/medium/danger)
+    private lateinit var openAiService: OpenAiAssistantService // wrapper na wywołanie OpenAI (HTTP + parsowanie)
+    private lateinit var logger: AppLogger                     // logger -> Logcat + zapis do pliku
 
     // =======================
-    //     Stan aplikacji
+    //  Voice handler (parser)
     // =======================
-    var sliderValue by mutableStateOf(0f)
-    var isSliderInUse = false
-    var selectedMode by mutableStateOf("zwięzły")
-    var searchTerm: String? = null
-    var isNotificationMode by mutableStateOf(true) // true = tylko dźwięki, false = odczyt TTS
+    // To jest czysta logika: tekst -> VoiceCommand (bez Android SDK),
+    // dlatego wyniesione do klasy VoiceCommandHandler.
+    private val voiceHandler = VoiceCommandHandler()
 
-    // Kamera + audio
-    private lateinit var cameraExecutor: ExecutorService
-    private lateinit var imageCapture: ImageCapture
-    private lateinit var previewView: PreviewView
-    private lateinit var audioRecord: AudioRecord
-    private var isNoiseDetectionRunning = false
-
-    private var lastNoiseRequestTime = 0L
-    private val noiseRequestCooldown = 10_000L
-
-    // Dane odpowiedzi
-    private val responseList = mutableListOf<String>()
-    private var displayedResponseIndex = 0
-    private val totalMessages get() = responseList.size
-
-    // UI
-    var responseText by mutableStateOf("Odpowiedź Asystenta pojawi się tutaj.")
-    var isLoading by mutableStateOf(false)
-    var errorMessage by mutableStateOf("")
-
-    // TTS
-    private lateinit var textToSpeech: TextToSpeech
-    private var isTtsReady = false
+    // =======================
+    //  ViewModel (stan + logika aplikacyjna)
+    // =======================
+    // ViewModel trzyma stan UI (StateFlow) i logikę:
+    // - sliderValue / selectedMode / isNotificationMode
+    // - historia odpowiedzi i nawigacja prev/next/latest
+    // - interpretacja komend VoiceCommand -> VoiceEffect
+    private lateinit var vm: MainViewModel
 
     // ===============================
-    //  Rozpoznawanie mowy
+    //  Rozpoznawanie mowy (Activity Result API)
     // ===============================
+    // speechResultLauncher jest wymagany przez Androida do obsługi wyniku Speech Recognizer.
+    // ViewModel nie może rejestrować launcherów, więc zostaje w Activity.
     private val speechResultLauncher =
         registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
             if (result.resultCode == Activity.RESULT_OK) {
                 val data = result.data
                 val matches = data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)
+
+                // 1) Android zwraca listę rozpoznanych propozycji -> bierzemy pierwszą
                 val recognizedText = matches?.firstOrNull()?.lowercase(Locale.getDefault()) ?: ""
                 log("Voice recognized: $recognizedText")
-                handleVoiceCommand(recognizedText)
+
+                // 2) Parser: tekst -> VoiceCommand (czysta logika, bez Androida)
+                val cmd = voiceHandler.parse(recognizedText)
+
+                // 3) ViewModel: VoiceCommand -> VoiceEffect (co zrobić + ewentualny tekst do TTS)
+                val effect = vm.executeVoiceCommand(cmd)
+
+                // 4) Activity wykonuje efekt (bo efekty dotykają platformy: TTS, wysłanie requestu)
+                handleVoiceEffect(effect)
             }
         }
 
-    // ===============================
-    // onCreate
-    // ===============================
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        // Inicjalizacja TTS
-        textToSpeech = TextToSpeech(this) { status ->
-            if (status == TextToSpeech.SUCCESS) {
-                val result = textToSpeech.setLanguage(Locale("pl", "PL"))
-                textToSpeech.setSpeechRate(2.0f) // 🔊 2x szybciej
-                if (result == TextToSpeech.LANG_MISSING_DATA || result == TextToSpeech.LANG_NOT_SUPPORTED) {
-                    log("Polski język nieobsługiwany w TTS.")
-                } else {
-                    isTtsReady = true
-                    log("TTS initialized successfully (Polish, 2x speed).")
-                    CoroutineScope(Dispatchers.Main).launch {
-                        delay(1000)
-                        speak("Asystent jest gotowy do pracy.")
-                    }
-                }
-            } else {
-                log("TTS initialization failed.")
-            }
+        // =======================
+        // Logger
+        // =======================
+        // Logger jest platformowy (Context + pliki), -> Activity
+        logger = AppLogger(this)
+
+        // =======================
+        // OpenAI service
+        // =======================
+        // Serwis HTTP – zwykle w warstwie data. Zostaje tu na razie,
+        // bo sendRequest dalej jest w Activity (kamera + callbacki).
+        openAiService = OpenAiAssistantService(apiKey = openAiApiKey, baseUrl = openAiUrl)
+
+        // =======================
+        // TTS + Sound
+        // =======================
+        // Kontrolery platformowe -> Activity
+        tts = TtsController(this, onLog = ::log)
+        soundPlayer = SoundPlayer(this, onLog = ::log)
+
+        // Krótka informacja głosowa po starcie (wykonanie w Main)
+        lifecycleScope.launch(Dispatchers.Main) {
+            delay(1000)
+            tts.speak("Asystent jest gotowy do pracy.")
         }
 
+        // =======================
+        // Camera
+        // =======================
+        // previewView to Android View, który potem w Compose wyświetlamy przez AndroidView
         previewView = PreviewView(this)
 
-        // Uprawnienia
+        // CameraController inicjalizuje CameraX + daje funkcję captureBase64()
+        cameraController = CameraController(
+            context = this,
+            lifecycleOwner = this,
+            previewView = previewView
+        )
+
+        // =======================
+        // Scheduler -> ViewModel
+        // =======================
+        // FrequencyScheduler steruje cyklicznym wywoływaniem sendRequest.
+        // Sam scheduler jest w domain, ale onTick wywołuje sendRequest (platform),
+        // więc tworzymy scheduler w Activity i wstrzykujemy do ViewModel.
+        val scheduler = FrequencyScheduler(
+            scope = lifecycleScope,
+            onTick = { runOnUiThread { sendRequest() } } // onTick odpala request na UI thread
+        )
+
+        // ViewModelFactory wstrzykuje scheduler do VM
+        vm = ViewModelProvider(this, MainViewModelFactory(scheduler))[MainViewModel::class.java]
+
+        // =======================
+        // Noise detector
+        // =======================
+        // NoiseDetector wykrywa głośne dźwięki i odpala sendRequest().
+        noiseDetector = NoiseDetector(
+            threshold = 30000,
+            cooldownMs = 10_000L,
+            onLog = ::log,
+            onLoudNoise = { _ -> runOnUiThread { sendRequest() } }
+        )
+
+        // =======================
+        // Permissions
+        // =======================
+        // Kamera
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA)
             != PackageManager.PERMISSION_GRANTED
         ) {
             requestCameraPermissionLauncher.launch(Manifest.permission.CAMERA)
-        } else initializeCamera()
+        } else {
+            // Jeśli permission jest, start kamery (CameraX)
+            cameraController.initializeCamera(::log)
+        }
 
+        // Mikrofon (noise detection)
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
             != PackageManager.PERMISSION_GRANTED
         ) {
             requestAudioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
-        } else initializeNoiseDetection()
+        } else {
+            noiseDetector.start()
+        }
 
-        // UI
+        // =======================
+        // Compose UI
+        // =======================
         setContent {
+            // Pobieramy stan z ViewModel (StateFlow) do Compose
+            val state = vm.uiState.collectAsState().value
+
             ResponseScreen2(
-                sliderValue = sliderValue,
-                selectedMode = selectedMode,
-                isSoundMode = isNotificationMode,
-                responseText = responseText,
-                isLoading = isLoading,
-                errorMessage = errorMessage,
-                currentMessageIndex = displayedResponseIndex,
-                totalMessages = totalMessages,
+                // Stan UI (brany z ViewModel)
+                sliderValue = state.sliderValue,
+                selectedMode = state.selectedMode,
+                isSoundMode = state.isNotificationMode,
+
+                responseText = state.responseText,
+                isLoading = state.isLoading,
+                errorMessage = state.errorMessage,
+
+                currentMessageIndex = state.currentMessageIndex,
+                totalMessages = state.totalMessages,
+
+                // Akcje UI -> ViewModel / Activity
                 onSendRequest = { sendRequest() },
+
                 onVoiceCommand = {
-                    speak("Powiedz wymień opcje lub użyj innej komendy.")
-                    CoroutineScope(Dispatchers.Main).launch {
+                    // Activity: TTS i uruchomienie rozpoznawania głosu to platforma
+                    tts.speak("Powiedz wymień opcje lub użyj innej komendy.")
+                    lifecycleScope.launch(Dispatchers.Main) {
                         delay(3000)
                         startVoiceRecognition()
                     }
                 },
-                onSliderChange = { value ->
-                    sliderValue = value
-                    isSliderInUse = true
-                },
-                onSliderRelease = {
-                    isSliderInUse = false
-                    applyFrequency()
-                },
-                onPrevious = {
-                    if (displayedResponseIndex > 0) {
-                        displayedResponseIndex--
-                        responseText = responseList[displayedResponseIndex]
-                    }
-                },
-                onNext = {
-                    if (displayedResponseIndex < responseList.size - 1) {
-                        displayedResponseIndex++
-                        responseText = responseList[displayedResponseIndex]
-                    }
-                },
-                onLatest = {
-                    displayedResponseIndex = responseList.size - 1
-                    responseText = responseList[displayedResponseIndex]
-                },
-                onModeChange = { mode ->
-                    selectedMode = mode
-                    if (mode == "szukaj") searchTerm = null
-                },
+
+                // Slider: zmiana wartości -> VM, a po puszczeniu -> VM uruchamia scheduler
+                onSliderChange = { value -> vm.onSliderChange(value) },
+                onSliderRelease = { vm.applyFrequencyFromSlider() },
+
+                // Historia odpowiedzi: cała logika w VM
+                onPrevious = { vm.previousMessage() },
+                onNext = { vm.nextMessage() },
+                onLatest = { vm.latestMessage() },
+
+                // Zmiana trybu -> VM
+                onModeChange = { mode -> vm.onModeChange(mode) },
+
+                // Toggle sound/tts: VM zmienia flagę, Activity robi TTS
                 onToggleSoundMode = {
-                    isNotificationMode = !isNotificationMode
-                    if (isNotificationMode) speak("Tryb powiadomień dźwiękowych włączony.")
-                    else speak("Tryb odczytu wiadomości włączony.")
+                    val msg = vm.toggleSoundMode()
+                    tts.speak(msg)
                 },
+
+                // previewView jest Android View, więc Activity przekazuje referencję
                 previewView = previewView
             )
         }
-
-        cameraExecutor = Executors.newSingleThreadExecutor()
-    }
-
-    // ===============================
-    //  Detekcja hałasu
-    // ===============================
-    private fun initializeNoiseDetection() {
-        val bufferSize = AudioRecord.getMinBufferSize(
-            44100,
-            AudioFormat.CHANNEL_IN_MONO,
-            AudioFormat.ENCODING_PCM_16BIT
-        )
-
-        if (bufferSize <= 0) {
-            log("Invalid buffer size for AudioRecord.")
-            return
-        }
-
-        audioRecord = AudioRecord(
-            MediaRecorder.AudioSource.MIC,
-            44100,
-            AudioFormat.CHANNEL_IN_MONO,
-            AudioFormat.ENCODING_PCM_16BIT,
-            bufferSize
-        )
-
-        try {
-            audioRecord.startRecording()
-            isNoiseDetectionRunning = true
-            log("Noise detection started.")
-        } catch (e: Exception) {
-            log("Error starting audio recording: ${e.message}")
-            return
-        }
-
-        Thread {
-            val buffer = ShortArray(bufferSize)
-            while (isNoiseDetectionRunning) {
-                val read = audioRecord.read(buffer, 0, buffer.size)
-                if (read > 0) {
-                    val amplitude = buffer.take(read).maxOrNull()?.toInt() ?: 0
-                    if (amplitude > 30000) {
-                        val currentTime = System.currentTimeMillis()
-                        if (currentTime - lastNoiseRequestTime >= noiseRequestCooldown) {
-                            lastNoiseRequestTime = currentTime
-                            log("Loud noise detected (amp=$amplitude). Sending request.")
-                            runOnUiThread { sendRequest() }
-                        }
-                    }
-                }
-                Thread.sleep(100)
-            }
-        }.start()
     }
 
     override fun onDestroy() {
         super.onDestroy()
-        isNoiseDetectionRunning = false
-        if (::audioRecord.isInitialized) {
-            audioRecord.stop()
-            audioRecord.release()
-        }
-        if (::textToSpeech.isInitialized) {
-            textToSpeech.stop()
-            textToSpeech.shutdown()
-        }
+
+        // Sprzątanie zasobów platformowych
+        if (::noiseDetector.isInitialized) noiseDetector.stop()
+        if (::tts.isInitialized) tts.shutdown()
+        if (::cameraController.isInitialized) cameraController.shutdown()
     }
 
     // ===============================
-    // Uprawnienia
+    // Permissions: kamera
     // ===============================
     private val requestCameraPermissionLauncher =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { isGranted ->
-            if (isGranted) initializeCamera()
-            else Toast.makeText(this, "Camera permission is required", Toast.LENGTH_LONG).show()
+            if (isGranted) {
+                cameraController.initializeCamera(::log)
+            } else {
+                Toast.makeText(this, "Camera permission is required", Toast.LENGTH_LONG).show()
+            }
         }
 
+    // ===============================
+    // Permissions: mikrofon
+    // ===============================
     private val requestAudioPermissionLauncher =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { isGranted ->
-            if (isGranted) initializeNoiseDetection()
-            else Toast.makeText(this, "Audio permission is required", Toast.LENGTH_LONG).show()
-        }
-
-    // ===============================
-    // Kamera
-    // ===============================
-    private fun initializeCamera() {
-        val cameraProviderFuture = ProcessCameraProvider.getInstance(this)
-        cameraProviderFuture.addListener({
-            val cameraProvider = cameraProviderFuture.get()
-            val preview = Preview.Builder().build().also {
-                it.setSurfaceProvider(previewView.surfaceProvider)
-            }
-            imageCapture = ImageCapture.Builder().build()
-
-            try {
-                cameraProvider.unbindAll()
-                cameraProvider.bindToLifecycle(
-                    this,
-                    CameraSelector.DEFAULT_BACK_CAMERA,
-                    preview,
-                    imageCapture
-                )
-                log("Camera initialized successfully.")
-            } catch (exc: Exception) {
-                log("Failed to initialize camera: ${exc.message}")
-            }
-        }, ContextCompat.getMainExecutor(this))
-    }
-
-    // ===============================
-    //  Częstotliwość automatyczna
-    // ===============================
-    private fun applyFrequency() {
-        val freqSec = (sliderValue * 5).toInt()
-        if (freqSec > 0) {
-            sendRequest()
-            CoroutineScope(Dispatchers.IO).launch {
-                while (!isSliderInUse && sliderValue > 0f) {
-                    delay(freqSec * 1000L)
-                    if (!isSliderInUse && sliderValue > 0f) sendRequest()
-                }
-            }
-        }
-    }
-
-    // ===============================
-    //  Wysyłanie obrazu
-    // ===============================
-    private fun sendRequest() {
-        isLoading = true
-        errorMessage = ""
-        captureImage { base64Image ->
-            if (base64Image != null) {
-                sendImageAnalysisRequest(base64Image) { response ->
-                    responseList.add(response)
-                    displayedResponseIndex = responseList.size - 1
-                    responseText = response
-                    isLoading = false
-                    handleResponse(response)
-                }
+            if (isGranted) {
+                noiseDetector.start()
             } else {
-                errorMessage = "Error: Could not capture image."
-                isLoading = false
+                Toast.makeText(this, "Audio permission is required", Toast.LENGTH_LONG).show()
             }
         }
-    }
-
-    private fun captureImage(onResult: (String?) -> Unit) {
-        try {
-            imageCapture.takePicture(cameraExecutor, object : ImageCapture.OnImageCapturedCallback() {
-                override fun onCaptureSuccess(image: ImageProxy) {
-                    val base64Image = imageToBase64(image)
-                    onResult(base64Image)
-                    image.close()
-                }
-
-                override fun onError(exception: ImageCaptureException) {
-                    onResult(null)
-                }
-            })
-        } catch (exc: Exception) {
-            onResult(null)
-        }
-    }
-
-    private fun imageToBase64(image: ImageProxy): String? {
-        val buffer: ByteBuffer = image.planes[0].buffer
-        val bytes = ByteArray(buffer.remaining())
-        buffer.get(bytes)
-        return Base64.encodeToString(bytes, Base64.NO_WRAP)
-    }
 
     // ===============================
-    //  Komunikacja z API
+    // Core action: send request
     // ===============================
-    private fun sendImageAnalysisRequest(base64Image: String, onResult: (String) -> Unit) {
-        val client = OkHttpClient()
-        val agentDescription = "You are an assistant of a visually impaired person. Respond in Polish."
-
-        val textContent = when (selectedMode) {
-            "zwięzły" -> "Przeanalizuj zdjęcie i sklasyfikuj: bezpiecznie, ryzykownie, niebezpiecznie. Pierwsze słowo to klasyfikacja."
-            "szczegółowy" -> "Przeanalizuj zdjęcie i sklasyfikuj: bezpiecznie, ryzykownie, niebezpiecznie. Pierwsze słowo to klasyfikacja. Uzasadnij decyzję w punktach. Pomiń oświetlenie, zwróć uwagę na przedmioty będące na prost zdjęcia które mogą przeszkadzać w przemieszczeniu się."
-            "opisowy" -> "Sklasyfikuj zdjęcie i dokładnie opisz, co widać."
-            "szukaj" -> if (searchTerm != null)
-                "Sprawdź, czy na zdjęciu jest obiekt: $searchTerm."
-            else "Opisz co widzisz."
-            else -> "Opisz, co widzisz."
+    // Ten fragment zostaje w Activity, bo:
+    // - captureBase64() jest platformowe (kamera)
+    // - onResponse callbacki wracają z wątków
+    // Ale stan "loading / error / response history" trzymamy w VM.
+    private fun sendRequest() {
+        if (openAiApiKey.isBlank()) {
+            vm.setError("Brak klucza API (OPENAI_API_KEY).")
+            return
         }
 
-        val userContentArray = JSONArray().apply {
-            put(JSONObject().apply { put("type", "text"); put("text", textContent) })
-            put(JSONObject().apply {
-                put("type", "image_url")
-                put("image_url", JSONObject().apply { put("url", "data:image/jpeg;base64,$base64Image") })
-            })
-        }
+        // VM steruje loading/error
+        vm.setLoading(true)
+        vm.setError("") // czyści error
 
-        val messagesArray = JSONArray().apply {
-            put(JSONObject().apply { put("role", "system"); put("content", agentDescription) })
-            put(JSONObject().apply { put("role", "user"); put("content", userContentArray) })
-        }
+        // 1) Zrób zdjęcie i daj base64 (CameraController)
+        cameraController.captureBase64 { base64Image ->
+            runOnUiThread {
+                if (base64Image == null) {
+                    vm.setError("Error: Could not capture image.")
+                    return@runOnUiThread
+                }
 
-        val requestBodyJson = JSONObject().apply {
-            put("model", "gpt-4o-mini")
-            put("messages", messagesArray)
-            put("max_tokens", 300)
-        }
+                // 2) Pobierz aktualny stan z VM (wybrany tryb + searchTerm)
+                val st = vm.uiState.value
 
-        val requestBody = RequestBody.create("application/json".toMediaTypeOrNull(), requestBodyJson.toString())
-        val request = Request.Builder()
-            .url(openAiUrl)
-            .addHeader("Authorization", "Bearer $openAiApiKey")
-            .addHeader("Content-Type", "application/json")
-            .post(requestBody)
-            .build()
+                // 3) Wywołaj OpenAI (sieć) -> callback z odpowiedzią
+                openAiService.analyzeImageBase64(
+                    base64Image = base64Image,
+                    selectedMode = st.selectedMode,
+                    searchTerm = st.searchTerm
+                ) { response ->
+                    runOnUiThread {
+                        // 4) VM zapisuje odpowiedź do historii i wyłącza loading
+                        val feedback = vm.onNewResponse(response)
 
-        client.newCall(request).enqueue(object : Callback {
-            override fun onFailure(call: Call, e: IOException) = runOnUiThread {
-                onResult("Request failed: ${e.message}")
-            }
-
-            override fun onResponse(call: Call, response: Response) {
-                if (response.isSuccessful) {
-                    val responseBody = response.body?.string()
-                    try {
-                        val content = JSONObject(responseBody ?: "")
-                            .getJSONArray("choices")
-                            .getJSONObject(0)
-                            .getJSONObject("message")
-                            .getString("content")
-                        runOnUiThread { onResult(content) }
-                    } catch (e: Exception) {
-                        runOnUiThread { onResult("Parse error: ${e.message}") }
+                        // 5) Activity wykonuje feedback platformowy (dźwięk/TTS)
+                        performFeedback(feedback, response)
                     }
-                } else runOnUiThread { onResult("API error: ${response.code}") }
-            }
-        })
-    }
-
-    // ===============================
-    //  Obsługa odpowiedzi
-    // ===============================
-    private fun handleResponse(response: String) {
-        val cleaned = response.lowercase().replace("""[^\p{L}\p{Nd}\s]+""".toRegex(), "")
-
-        when {
-            "niebezpiecznie" in cleaned -> {
-                if (isNotificationMode) playSound("dangerous")
-                else speak(response)
-            }
-            "ryzykownie" in cleaned -> {
-                if (isNotificationMode) playSound("medium_safe")
-                else speak(response)
-            }
-            "bezpiecznie" in cleaned -> {
-                if (isNotificationMode) playSound("safe")
-                else speak(response)
-            }
-            else -> if (!isNotificationMode) speak(response)
-        }
-    }
-
-    // ===============================
-    //  Dźwięk i mowa
-    // ===============================
-    private fun speak(text: String) {
-        if (!isTtsReady || text.isBlank()) return
-        CoroutineScope(Dispatchers.Main).launch {
-            val sentences = text.split(Regex("(?<=[.!?])\\s+"))
-            for ((i, sentence) in sentences.withIndex()) {
-                val queueMode = if (i == 0) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD
-                textToSpeech.speak(sentence.take(400), queueMode, null, null)
+                }
             }
         }
     }
 
-    private fun playSound(type: String) {
-        if (textToSpeech.isSpeaking) textToSpeech.stop()
-        val resId = when (type) {
-            "safe" -> R.raw.safe_sound
-            "medium_safe" -> R.raw.medium_safe_sound
-            "dangerous" -> R.raw.dangerous_sound
-            else -> return
+    // ===============================
+    // Feedback (platform)
+    // ===============================
+    // feedback -> albo dźwięk, albo TTS zależnie od trybu
+    // Klasyfikacja (safe/medium/danger) jest liczona w ViewModel.
+    private fun performFeedback(cmd: FeedbackCommand, response: String) {
+        val st = vm.uiState.value
+
+        // Jeśli jesteśmy w trybie odczytu -> zawsze mówimy odpowiedź
+        if (!st.isNotificationMode) {
+            tts.speak(response)
+            return
         }
-        val mediaPlayer = MediaPlayer.create(this, resId)
-        mediaPlayer.setOnCompletionListener { it.release() }
-        mediaPlayer.start()
+
+        // Jeśli jesteśmy w trybie powiadomień -> gramy odpowiedni dźwięk
+        when (cmd) {
+            FeedbackCommand.DANGEROUS -> { tts.stop(); soundPlayer.play("dangerous") }
+            FeedbackCommand.MEDIUM -> { tts.stop(); soundPlayer.play("medium_safe") }
+            FeedbackCommand.SAFE -> { tts.stop(); soundPlayer.play("safe") }
+            FeedbackCommand.NONE -> { /* brak klasyfikacji -> brak dźwięku */ }
+        }
     }
 
     // ===============================
-    //  Komendy głosowe
+    // Voice recognition (start intent)
     // ===============================
+    // Activity uruchamia wbudowany mechanizm Speech Recognizer (platform).
     private fun startVoiceRecognition() {
         val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
         intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
@@ -508,331 +359,33 @@ class MainActivityAsystent : ComponentActivity() {
         speechResultLauncher.launch(intent)
     }
 
-    private fun handleVoiceCommand(recognizedText: String) {
-        when {
-            recognizedText.contains("asystent wyślij") -> sendRequest()
-            recognizedText.contains("tryb zwięzły") -> { selectedMode = "zwięzły"; speak("Ustawiono tryb zwięzły.") }
-            recognizedText.contains("tryb opisowy") -> { selectedMode = "opisowy"; speak("Ustawiono tryb opisowy.") }
-            recognizedText.contains("tryb szczegółowy") -> { selectedMode = "szczegółowy"; speak("Ustawiono tryb szczegółowy.") }
-            recognizedText.contains("tryb szukaj") -> { selectedMode = "szukaj"; speak("Tryb szukaj aktywny.") }
-            recognizedText.contains("szukaj ") -> {
-                selectedMode = "szukaj"
-                val objectName = recognizedText.substringAfter("szukaj ").trim()
-                searchTerm = objectName
-                speak("Szukam obiektu $objectName")
+    // ===============================
+    // VoiceEffect -> wykonanie (platform)
+    // ===============================
+    // ViewModel zwraca efekty, Activity je wykonuje:
+    // - Speak -> TTS
+    // - SendRequest -> sendRequest
+    private fun handleVoiceEffect(effect: MainViewModel.VoiceEffect) {
+        when (effect) {
+            MainViewModel.VoiceEffect.SendRequest -> sendRequest()
+
+            is MainViewModel.VoiceEffect.Speak -> tts.speak(effect.text)
+
+            is MainViewModel.VoiceEffect.SpeakAndSend -> {
+                tts.speak(effect.text)
                 sendRequest()
             }
-            recognizedText.contains("włącz powiadomienia") -> { isNotificationMode = true; speak("Powiadomienia włączone.") }
-            recognizedText.contains("włącz odczyt") -> { isNotificationMode = false; speak("Odczyt głosowy włączony.") }
-            recognizedText.contains("odczytaj wiadomość") -> speak(responseText)
-            recognizedText.contains("ustaw częstotliwość na") -> {
-                val num = recognizedText.filter { it.isDigit() }
-                if (num.isNotEmpty()) {
-                    val freq = num.toInt()
-                    sliderValue = freq / 5f
-                    speak("Częstotliwość ustawiona na $freq sekund.")
-                    applyFrequency()
-                } else speak("Nie znaleziono liczby.")
-            }
-            recognizedText.contains("wyłącz częstotliwość") -> { sliderValue = 0f; speak("Częstotliwość wyłączona.") }
-            recognizedText.contains("sprawdź tryb") -> {
-                if (isNotificationMode)
-                    speak("Aktualnie włączony jest tryb powiadomień dźwiękowych. Asystent nie odczytuje odpowiedzi głosowo.")
-                else
-                    speak("Aktualnie włączony jest tryb odczytu wiadomości. Asystent czyta odpowiedzi na głos.")
-            }
-            recognizedText.contains("wymień opcje") -> speak("Dostępne komendy to: wyślij, tryb opisowy, zwięzły, szczegółowy, szukaj, włącz powiadomienia, włącz odczyt, ustaw częstotliwość na, wyłącz częstotliwość.")
-            else -> speak("Nie rozumiem polecenia.")
+
+            MainViewModel.VoiceEffect.ReadCurrentMessage ->
+                tts.speak(vm.uiState.value.responseText)
         }
     }
 
     // ===============================
-    //  Logi
+    // Logging
     // ===============================
+    // log() używane jest jako callback dla wielu kontrolerów (kamera, noise, tts, sound)
     private fun log(message: String) {
-        Log.d("AsystentAI", message)
-        writeLogToFile(message)
-    }
-
-    private fun writeLogToFile(message: String) {
-        try {
-            val logFile = File(filesDir, logFileName)
-            val writer = FileWriter(logFile, true)
-            writer.appendLine("${System.currentTimeMillis()}: $message")
-            writer.close()
-        } catch (_: Exception) {
-        }
-    }
-}
-
-// =====================================================================
-// Ekran główny – ResponseScreen2
-// =====================================================================
-@Composable
-fun ResponseScreen2(
-    sliderValue: Float,
-    selectedMode: String,
-    isSoundMode: Boolean,
-
-    responseText: String,
-    isLoading: Boolean,
-    errorMessage: String,
-
-    currentMessageIndex: Int,
-    totalMessages: Int,
-
-    onSendRequest: () -> Unit,
-    onVoiceCommand: () -> Unit,
-    onSliderChange: (Float) -> Unit,
-    onSliderRelease: () -> Unit,
-    onPrevious: () -> Unit,
-    onNext: () -> Unit,
-    onLatest: () -> Unit,
-    onModeChange: (String) -> Unit,
-    onToggleSoundMode: () -> Unit,
-
-    previewView: PreviewView,
-) {
-    val modes = listOf("zwięzły", "szczegółowy", "opisowy", "szukaj")
-    var expanded by remember { mutableStateOf(false) }
-
-    Surface(
-        modifier = Modifier
-            .fillMaxSize()
-            .padding(16.dp),
-        color = MaterialTheme.colorScheme.background
-    ) {
-        Column(
-            modifier = Modifier.fillMaxSize(),
-            horizontalAlignment = Alignment.CenterHorizontally
-        ) {
-            // Podgląd kamery
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .aspectRatio(4f / 3f)
-                    .padding(8.dp)
-            ) {
-                AndroidView(factory = { previewView }, modifier = Modifier.fillMaxSize())
-            }
-
-            Spacer(modifier = Modifier.height(16.dp))
-
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(top = 100.dp)
-                    .padding(horizontal = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Text("Witaj", style = MaterialTheme.typography.titleMedium)
-            }
-
-            Spacer(modifier = Modifier.height(4.dp))
-
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                // Suwak (z etykietą)
-                Column(
-                    horizontalAlignment = Alignment.Start,
-                    modifier = Modifier
-                        .weight(1f)
-                        .padding(top = 5.dp)
-                ) {
-                    Text("Częstotliwość: ${(sliderValue * 5).toInt()}s", style = MaterialTheme.typography.labelMedium)
-                    Slider(
-                        value = sliderValue,
-                        onValueChange = onSliderChange,
-                        onValueChangeFinished = onSliderRelease,
-                        valueRange = 0f..6f,
-                        steps = 5,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                }
-
-                Spacer(modifier = Modifier.width(16.dp))
-
-                // Dropdown z trybem
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier.padding(top = 5.dp)
-                ) {
-                    Text("Tryb asystenta", style = MaterialTheme.typography.labelMedium)
-                    Spacer(modifier = Modifier.width(4.dp))
-                    Box {
-                        Button(
-                            onClick = { expanded = true },
-                            colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary)
-                        ) {
-                            Text(selectedMode, color = MaterialTheme.colorScheme.onPrimary)
-                        }
-                        DropdownMenu(
-                            expanded = expanded,
-                            onDismissRequest = { expanded = false }
-                        ) {
-                            modes.forEach { mode ->
-                                DropdownMenuItem(
-                                    onClick = {
-                                        expanded = false
-                                        onModeChange(mode)
-                                    },
-                                    text = { Text(mode) }
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-
-            Spacer(modifier = Modifier.height(16.dp))
-
-            // Obszar z odpowiedzią
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .weight(1f)
-                    .padding(horizontal = 8.dp),
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Box(
-                    modifier = Modifier
-                        .weight(1f)
-                        .background(MaterialTheme.colorScheme.surface)
-                        .padding(8.dp)
-                        .fillMaxHeight()
-                ) {
-                    if (isLoading) {
-                        // Ładowanie
-                        Box(
-                            modifier = Modifier.fillMaxSize(),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                Text("Ładuje odpowiedź...")
-                                Spacer(modifier = Modifier.height(16.dp))
-                                CircularProgressIndicator()
-                            }
-                        }
-                    } else if (totalMessages == 0) {
-                        // Brak odpowiedzi
-                        Box(
-                            modifier = Modifier.fillMaxSize(),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Column(
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .verticalScroll(rememberScrollState())
-                                    .padding(8.dp)
-                            ) {
-                                Text("Asystent AI osób niewidomych", style = MaterialTheme.typography.titleMedium)
-                                Spacer(modifier = Modifier.height(8.dp))
-                                Text("Możesz użyć przycisków Wyślij zapytanie lub Komendy głosowe znajdujących się na dole ekranu.")
-                            }
-                        }
-                    } else {
-                        // Wyświetlenie odpowiedzi
-                        Column(
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .verticalScroll(rememberScrollState())
-                                .padding(8.dp)
-                        ) {
-                            if (errorMessage.isNotEmpty()) {
-                                Text("Error:", color = MaterialTheme.colorScheme.error)
-                                Text(errorMessage)
-                            } else {
-                                Text("Odpowiedź:", style = MaterialTheme.typography.titleMedium)
-                                Spacer(modifier = Modifier.height(8.dp))
-                                Text(responseText)
-                            }
-                        }
-                    }
-                }
-
-                Spacer(modifier = Modifier.width(8.dp))
-
-                // Kolumna z przyciskami
-                Column(
-                    verticalArrangement = Arrangement.Bottom,
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    modifier = Modifier
-                        .padding(vertical = 8.dp)
-                        .fillMaxHeight()
-                ) {
-                    // Powiadomienia / TTS
-                    IconButton(onClick = { if (!isSoundMode) onToggleSoundMode() }) {
-                        Icon(
-                            imageVector = Icons.Default.Notifications,
-                            contentDescription = "Powiadomienia dźwiękowe",
-                            modifier = Modifier.size(32.dp),
-                            tint = if (isSoundMode) MaterialTheme.colorScheme.primary
-                            else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.5f)
-                        )
-                    }
-                    Spacer(modifier = Modifier.width(16.dp))
-
-                    IconButton(onClick = { if (isSoundMode) onToggleSoundMode() }) {
-                        Icon(
-                            imageVector = Icons.Default.Phone,
-                            contentDescription = "Tryb odczytu TTS",
-                            modifier = Modifier.size(32.dp),
-                            tint = if (!isSoundMode) MaterialTheme.colorScheme.primary
-                            else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.5f)
-                        )
-                    }
-                    Spacer(modifier = Modifier.height(16.dp))
-
-                    // Nawigacja historii
-                    IconButton(onClick = onPrevious, enabled = currentMessageIndex > 0) {
-                        Icon(Icons.Default.KeyboardArrowUp, contentDescription = "Poprzednia wiadomość")
-                    }
-                    Spacer(modifier = Modifier.height(8.dp))
-                    IconButton(onClick = onNext, enabled = currentMessageIndex < totalMessages - 1) {
-                        Icon(Icons.Default.KeyboardArrowDown, contentDescription = "Następna wiadomość")
-                    }
-                    Spacer(modifier = Modifier.height(8.dp))
-                    IconButton(onClick = onLatest, enabled = currentMessageIndex < totalMessages - 1) {
-                        Icon(Icons.Default.ArrowDropDown, contentDescription = "Najnowsza wiadomość")
-                    }
-                }
-            }
-
-            Spacer(modifier = Modifier.height(8.dp))
-
-            if (totalMessages > 0) {
-                Text(
-                    text = "${currentMessageIndex + 1}/$totalMessages",
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    style = MaterialTheme.typography.bodySmall,
-                    modifier = Modifier
-                        .align(Alignment.Start)
-                        .padding(start = 16.dp)
-                )
-            }
-
-            Spacer(modifier = Modifier.height(16.dp))
-
-            // Dół ekranu
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp),
-                horizontalArrangement = Arrangement.SpaceAround
-            ) {
-                Button(onClick = onSendRequest) {
-                    Text("Wyślij zapytanie")
-                }
-                Button(onClick = onVoiceCommand) {
-                    Text("Komendy głosowe")
-                }
-            }
-        }
+        if (::logger.isInitialized) logger.d(message)
     }
 }
